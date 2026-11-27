@@ -240,14 +240,19 @@ def multiproc_add(analyzer, hash_tab, filename_iter, report, ncores):
         pr[core].join()
 
 
-def matcher_file_match_to_msgs(matcher, analyzer, hash_tab, filename):
-    """Cover for matcher.file_match_to_msgs so it can be passed to joblib"""
-    return matcher.file_match_to_msgs(analyzer, hash_tab, filename)
+def matcher_file_match_to_msgs(matcher, analyzer, hash_tab, filename,
+                               dbasename=None):
+    """Cover for matcher.file_match_to_msgs so it can be passed to joblib.
+       Returns the results of this query (they are made in the worker)."""
+    matcher.results = audfprint_match.MatcherResults()
+    matcher.file_match_to_msgs(analyzer, hash_tab, filename,
+                               dbasename=dbasename)
+    return matcher.results
 
 
 def do_cmd_multiproc(cmd, analyzer, hash_tab, filename_iter, matcher,
                      outdir, type, report, skip_existing=False,
-                     strip_prefix=None, ncores=1):
+                     strip_prefix=None, ncores=1, dbasename=None):
     """ Run the actual command, using multiple processors """
     # Compile the fingerprinting code once here, not once per process
     audfprint_fast.warm_up()
@@ -264,15 +269,31 @@ def do_cmd_multiproc(cmd, analyzer, hash_tab, filename_iter, matcher,
 
     elif cmd == 'match':
         # Running queries in parallel
-        msgslist = joblib.Parallel(n_jobs=ncores)(
+        resultslist = joblib.Parallel(n_jobs=ncores)(
             # Would use matcher.file_match_to_msgs(), but you
             # can't use joblib on an instance method
             joblib.delayed(matcher_file_match_to_msgs)(matcher, analyzer,
-                                                       hash_tab, filename)
+                                                       hash_tab, filename,
+                                                       dbasename)
             for filename in filename_iter
         )
-        for msgs in msgslist:
-            report(msgs)
+        # Gather the results of every query, in the order of the files
+        for results in resultslist:
+            for key, result in results.results.items():
+                known = matcher.results.results.get(key)
+                if known is None:
+                    matcher.results.results[key] = result
+                    continue
+                known.count += result.count
+                if known.isBetter(result.hashcommon, result.hashtotal):
+                    known.timecode = result.timecode
+                    known.match = result.match
+                    known.hashcommon = result.hashcommon
+                    known.hashtotal = result.hashtotal
+                    known.rank = result.rank
+                    known.setPercent(result.hashcommon, result.hashtotal)
+        # show results
+        print(f"\n{str(matcher.results)}")
 
     elif cmd == 'new' or cmd == 'add':
         # We add by forking multiple parallel threads each running
@@ -432,6 +453,8 @@ def main(argv):
 
     precomp_type = 'hashes'
 
+    # No database for precompute
+    dbasename = None
     # Set up the hash table, if we're using one (i.e., unless "precompute")
     if cmd != "precompute":
         # For everything other than precompute, we need a database name
@@ -488,7 +511,7 @@ def main(argv):
                          precomp_type, report,
                          skip_existing=args['--skip-existing'],
                          strip_prefix=args['--wavdir'],
-                         ncores=ncores)
+                         ncores=ncores, dbasename=dbasename)
     else:
         do_cmd(cmd, analyzer, hash_tab, filename_iter,
                matcher, args['--precompdir'], precomp_type, report,
