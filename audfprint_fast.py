@@ -2,7 +2,15 @@
 """
 audfprint_fast.py
 
-Compiled matching for audfprint (numba). Gives exactly the same rows as
+Compiled code for audfprint (numba), giving exactly the same results.
+
+Fingerprinting: the peak pruning and the landmark pairing of
+Analyzer.find_peaks() / peaks2landmarks(), and the store / merge loops of
+HashTable, were Python loops. Same peaks, landmarks, hashes and tables
+(same files, readable by any audfprint); the random choices for full
+buckets still use the same Python / numpy random calls, in the same order.
+
+Matching: gives exactly the same rows as
 HashTable.get_hits() + Matcher._best_count_ids() + Matcher._approx_match_counts(),
 without building the hit matrix nor scanning it once per reference.
 
@@ -18,8 +26,8 @@ For a song-length query, one .pklz gives around a million table entries
      holds more than threshcount hits; only those references are sorted
      and go through the usual per-reference loop.
 
-If numba is missing, AVAILABLE is False and audfprint_match uses its numpy code.
-Set AUDFPRINT_NO_NUMBA=1 to force the numpy code.
+If numba is missing, AVAILABLE is False and the Python / numpy code is used.
+Set AUDFPRINT_NO_NUMBA=1 to force it.
 """
 from __future__ import division, print_function
 
@@ -172,6 +180,184 @@ if AVAILABLE:
         hstamp[0] = stamp
         return pos
 
+    # ---------- fingerprint creation ----------
+
+    @numba.njit(cache=True, nogil=True)
+    def _spread(thresh, spv, srows, pos, val):
+        """ thresh = np.maximum(thresh, val * spv[srows - pos + k]) """
+        off = srows - pos
+        for k in range(srows):
+            cand = val * spv[off + k]
+            cur = thresh[k]
+            if not (cur >= cand or cur != cur):
+                thresh[k] = cand
+
+    @numba.njit(cache=True, nogil=True)
+    def _prune_peaks(sgt, fthresh, bthresh, spv, a_dec, maxpks):
+        """ Analyzer._decaying_threshold_fwd_prune(), then
+            _decaying_threshold_bwd_prune_peaks(), then the peak list of
+            find_peaks(). sgt is the spectrogram as (frames, bins). """
+        scols, srows = sgt.shape
+        peaks = np.zeros((scols, srows), np.uint8)
+        vals = np.empty(srows)
+        poss = np.empty(srows, np.int64)
+        used = np.zeros(srows, np.bool_)
+        # forward pass
+        thresh = fthresh.copy()
+        for col in range(scols):
+            s = sgt[col]
+            nc = 0
+            for i in range(srows):
+                v = s[i]
+                # locmax(s) & (s > thresh)
+                if i > 0 and not (v >= s[i - 1]):
+                    continue
+                if i + 1 < srows and s[i + 1] >= v:
+                    continue
+                if v > thresh[i]:
+                    vals[nc] = v
+                    poss[nc] = i
+                    nc += 1
+            # the maxpks largest (value, bin)
+            for _ in range(min(nc, maxpks)):
+                best = -1
+                for j in range(nc):
+                    if used[j]:
+                        continue
+                    if (best < 0 or vals[j] > vals[best]
+                            or (vals[j] == vals[best] and poss[j] > poss[best])):
+                        best = j
+                used[best] = True
+                _spread(thresh, spv, srows, poss[best], vals[best])
+                peaks[col, poss[best]] = 1
+            for j in range(nc):
+                used[j] = False
+            for k in range(srows):
+                thresh[k] *= a_dec
+        # backward pass
+        thresh = bthresh.copy()
+        for col in range(scols, 0, -1):
+            c = col - 1
+            n = 0
+            for i in range(srows):
+                if peaks[c, i] != 0:
+                    vals[n] = sgt[c, i]
+                    poss[n] = i
+                    n += 1
+            # sorted by (value, bin), largest first
+            for a in range(1, n):
+                v = vals[a]
+                p = poss[a]
+                b = a - 1
+                while b >= 0 and (vals[b] < v or (vals[b] == v and poss[b] < p)):
+                    vals[b + 1] = vals[b]
+                    poss[b + 1] = poss[b]
+                    b -= 1
+                vals[b + 1] = v
+                poss[b + 1] = p
+            for a in range(n):
+                v = vals[a]
+                p = poss[a]
+                if v >= thresh[p]:
+                    _spread(thresh, spv, srows, p, v)
+                    if col < scols:
+                        peaks[col, p] = 0
+                else:
+                    peaks[c, p] = 0
+            for k in range(srows):
+                thresh[k] = a_dec * thresh[k]
+        # peak list, by frame then bin
+        n = 0
+        for col in range(scols):
+            for i in range(srows):
+                if peaks[col, i] != 0:
+                    n += 1
+        cols = np.empty(n, np.int64)
+        bins = np.empty(n, np.int64)
+        n = 0
+        for col in range(scols):
+            for i in range(srows):
+                if peaks[col, i] != 0:
+                    cols[n] = col
+                    bins[n] = i
+                    n += 1
+        return cols, bins
+
+    @numba.njit(cache=True, nogil=True)
+    def _landmarks(cols, bins, mindt, targetdt, targetdf, maxpairs):
+        """ Analyzer.peaks2landmarks() for peaks sorted by frame (cols >= 0). """
+        n = cols.shape[0]
+        out = np.empty((n * max(maxpairs, 0), 4), np.int64)
+        if n == 0:
+            return out
+        scols = cols[n - 1] + 1
+        start = np.zeros(scols + 1, np.int64)
+        for i in range(n):
+            start[cols[i] + 1] += 1
+        for col in range(scols):
+            start[col + 1] += start[col]
+        m = 0
+        for col in range(scols):
+            hi = min(scols, col + targetdt)
+            for i in range(start[col], start[col + 1]):
+                peak = bins[i]
+                pairs = 0
+                for col2 in range(col + mindt, hi):
+                    if pairs < maxpairs:
+                        for j in range(start[col2], start[col2 + 1]):
+                            if abs(bins[j] - peak) < targetdf:
+                                if pairs < maxpairs:
+                                    out[m, 0] = col
+                                    out[m, 1] = peak
+                                    out[m, 2] = bins[j]
+                                    out[m, 3] = col2 - col
+                                    m += 1
+                                    pairs += 1
+        return out[:m]
+
+    @numba.njit(cache=True, nogil=True)
+    def _store(table, counts, depth, hashmask, timemask, idval,
+               times, hashes, full):
+        """ HashTable.store() for the hashes whose bucket has room; the
+            others (bucket full) are listed in order in full (hash, count, val)
+            for the random replacement. """
+        nfull = 0
+        for i in range(hashes.shape[0]):
+            hash_ = hashes[i] & hashmask
+            count = np.int64(counts[hash_])
+            val = idval + (times[i] & timemask)
+            if count < depth:
+                table[hash_, count] = val
+            else:
+                full[nfull, 0] = hash_
+                full[nfull, 1] = count
+                full[nfull, 2] = val
+                nfull += 1
+            counts[hash_] = count + 1
+        return nfull
+
+    @numba.njit(cache=True, nogil=True)
+    def _merge(table, counts, depth, httable, htcounts, idoffset, full):
+        """ HashTable.merge() for the buckets that keep all their values; the
+            others (more than depth values) are listed in full, in order. """
+        width = table.shape[1]
+        htwidth = httable.shape[1]
+        nfull = 0
+        for hash_ in range(htcounts.shape[0]):
+            htcount = np.int64(htcounts[hash_])
+            if htcount == 0:
+                continue
+            a = min(np.int64(counts[hash_]), width)
+            b = min(htcount, htwidth)
+            if a + b > depth:
+                full[nfull] = hash_
+                nfull += 1
+                continue
+            for k in range(b):
+                table[hash_, a + k] = (np.int64(httable[hash_, k]) + idoffset) & 0xFFFFFFFF
+            counts[hash_] = a + b
+        return nfull
+
 
 _BUFFERS = {}
 
@@ -278,3 +464,121 @@ def match_counts(matcher, ht, hashes, keep_local_maxes):
             if found_this_id > matcher.max_alignments_per_id:
                 break
     return results[:nresults, :]
+
+
+def _is_int(x):
+    return isinstance(x, (int, np.integer)) and not isinstance(x, bool)
+
+
+def prune_peaks(sgram, fthresh, bthresh, spvals, a_dec, maxpksperframe):
+    """ Same peak list as the two pruning passes of Analyzer.find_peaks(),
+        or None when the compiled code can't be used (then use the Python code). """
+    if not (AVAILABLE and _is_int(maxpksperframe) and maxpksperframe >= 0
+            and np.isfinite(a_dec) and np.all(np.isfinite(sgram))
+            and sgram.ndim == 2 and sgram.shape[0] > 0 and sgram.shape[1] > 0
+            and len(spvals) == 2 * sgram.shape[0] + 1):
+        return None
+    cols, bins = _prune_peaks(np.ascontiguousarray(sgram.T, dtype=np.float64),
+                              np.ascontiguousarray(fthresh, dtype=np.float64),
+                              np.ascontiguousarray(bthresh, dtype=np.float64),
+                              np.ascontiguousarray(spvals, dtype=np.float64),
+                              float(a_dec), int(maxpksperframe))
+    # same element types as the Python code: (int, numpy intp)
+    return list(zip(cols.tolist(), bins.astype(np.intp)))
+
+
+def landmarks(pklist, mindt, targetdt, targetdf, maxpairsperpeak):
+    """ Same landmarks as Analyzer.peaks2landmarks(), as an int64 array
+        (one row per landmark), or None when the compiled code can't be used. """
+    if not (AVAILABLE and _is_int(mindt) and mindt >= 0 and _is_int(targetdt)
+            and _is_int(maxpairsperpeak)
+            and isinstance(targetdf, (int, float, np.integer, np.floating))):
+        return None
+    if len(pklist) == 0:
+        return np.zeros((0, 4), np.int64)
+    try:
+        peaks = np.asarray(pklist)
+    except (ValueError, TypeError):
+        return None
+    if (peaks.ndim != 2 or peaks.shape[1] != 2
+            or not np.issubdtype(peaks.dtype, np.integer)):
+        return None
+    cols = np.ascontiguousarray(peaks[:, 0], dtype=np.int64)
+    bins = np.ascontiguousarray(peaks[:, 1], dtype=np.int64)
+    if cols[0] < 0 or np.any(cols[1:] < cols[:-1]):
+        return None
+    return _landmarks(cols, bins, int(mindt), int(targetdt), float(targetdf),
+                      int(maxpairsperpeak))
+
+
+def _int_array(x):
+    return (isinstance(x, np.ndarray) and np.issubdtype(x.dtype, np.integer)
+            and x.dtype != np.uint64)
+
+
+def store_hashes(ht, timehashpairs, idval, hashmask, timemask):
+    """ The loop of HashTable.store() for the hashes whose bucket has room.
+        Returns the others, in order, as [hash, count, val] lists for the
+        random replacement, or None when the compiled code can't be used. """
+    table = ht.table
+    counts = ht.counts
+    depth = ht.depth
+    if not (AVAILABLE and isinstance(table, np.ndarray) and table.ndim == 2
+            and table.dtype == np.uint32 and _int_array(counts)
+            and counts.ndim == 1 and counts.shape[0] == table.shape[0]
+            and 0 <= hashmask < table.shape[0]
+            and _is_int(depth) and 0 <= depth <= table.shape[1]
+            and _is_int(idval) and _is_int(timemask)
+            and 0 <= idval and 0 <= timemask and idval + timemask < (1 << 31)):
+        return None
+    try:
+        pairs = np.asarray(timehashpairs)
+    except (ValueError, TypeError):
+        return None
+    if pairs.ndim == 1 and pairs.size == 0:
+        return []
+    if not (_int_array(pairs) and pairs.ndim == 2 and pairs.shape[1] == 2):
+        return None
+    times = np.ascontiguousarray(pairs[:, 0], dtype=np.int64)
+    hashes = np.ascontiguousarray(pairs[:, 1], dtype=np.int64)
+    full = np.empty((len(hashes), 3), np.int64)
+    nfull = _store(table, counts, int(depth), int(hashmask), int(timemask),
+                   int(idval), times, hashes, full)
+    return full[:nfull].tolist()
+
+
+def merge_tables(ht_into, ht, idoffset):
+    """ The loop of HashTable.merge() for the buckets that keep all their
+        values. Returns the other buckets (ascending, for the random
+        subselection), or None when the compiled code can't be used. """
+    table = ht_into.table
+    counts = ht_into.counts
+    httable = ht.table
+    htcounts = ht.counts
+    if not (AVAILABLE and isinstance(table, np.ndarray) and isinstance(httable, np.ndarray)
+            and table.ndim == 2 and httable.ndim == 2
+            and table.dtype == np.uint32 and httable.dtype == np.uint32
+            and _int_array(counts) and _int_array(htcounts)
+            and counts.ndim == 1 and htcounts.ndim == 1
+            and _is_int(ht_into.depth) and ht_into.depth == table.shape[1]
+            and htcounts.shape[0] <= min(table.shape[0], counts.shape[0], httable.shape[0])
+            and _is_int(idoffset) and 0 <= idoffset < (1 << 32)):
+        return None
+    if (counts.size and counts.min() < 0) or (htcounts.size and htcounts.min() < 0):
+        return None
+    full = np.empty(htcounts.shape[0], np.intp)
+    nfull = _merge(table, counts, int(ht_into.depth), httable, htcounts,
+                   int(idoffset), full)
+    return full[:nfull]
+
+
+def warm_up():
+    """ Compile the fingerprinting code now (or load it from numba's cache),
+        before worker processes start: they then find it ready instead of
+        each compiling it. """
+    if not AVAILABLE:
+        return
+    prune_peaks(np.zeros((2, 3)), np.zeros(2), np.zeros(2), np.zeros(5), 0.5, 1)
+    landmarks([(0, 0), (2, 0)], 2, 63, 31, 3)
+    _store(np.zeros((2, 1), np.uint32), np.zeros(2, np.int32), 1, 1, 1, 2,
+           np.zeros(1, np.int64), np.zeros(1, np.int64), np.zeros((1, 3), np.int64))

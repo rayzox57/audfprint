@@ -18,6 +18,9 @@ import sys
 import numpy as np
 import scipy.io
 
+# Compiled store / merge loops (same tables, much faster)
+import audfprint_fast
+
 # Faster gzip decompression for the .pklz files when python-isal is installed
 try:
     from isal import igzip as gzip_reader
@@ -116,6 +119,16 @@ class HashTable(object):
         # sortedpairs[:,1] = sortedpairs[:,1] & hashmask
         # The id value is based on (id_ + 1) to avoid an all-zero value.
         idval = (id_ + 1) << self.maxtimebits
+        # Compiled version of the loop below: it gives back the hashes
+        # that found their bucket full, for the same random replacement
+        full = audfprint_fast.store_hashes(self, sortedpairs, idval,
+                                           hashmask, timemask)
+        if full is not None:
+            for hash_, count, val in full:
+                slot = random.randint(0, count)
+                if slot < self.depth:
+                    self.table[hash_, slot] = val
+            sortedpairs = []
         for time_, hash_ in sortedpairs:
             # Keep only the bottom part of the hash value
             hash_ &= hashmask
@@ -306,7 +319,12 @@ class HashTable(object):
         self.hashesperid = np.append(self.hashesperid, ht.hashesperid)
         # Shift all the IDs in the second table down by ncurrent
         idoffset = (1 << self.maxtimebits) * ncurrent
-        for hash_ in np.nonzero(ht.counts)[0]:
+        # Compiled version of the loop below for the buckets that keep all
+        # their values; the loop then only does the full ones
+        hashes = audfprint_fast.merge_tables(self, ht, idoffset)
+        if hashes is None:
+            hashes = np.nonzero(ht.counts)[0]
+        for hash_ in hashes:
             allvals = np.r_[self.table[hash_, :self.counts[hash_]],
                             ht.table[hash_, :ht.counts[hash_]] + idoffset]
             # ht.counts[hash_] may be more than the actual number of

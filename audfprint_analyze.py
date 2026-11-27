@@ -22,6 +22,8 @@ import glob
 import time
 
 import audio_read
+# Compiled peak search and landmark pairing (same results, much faster)
+import audfprint_fast
 # For utility, glob2hashtable
 import hash_table
 import stft
@@ -252,6 +254,25 @@ class Analyzer(object):
             sthresh = a_dec * sthresh
         return peaks
 
+    def _prune_peaks_compiled(self, sgram, a_dec):
+        """ Both pruning passes and the peak list of find_peaks() in
+            compiled code: same peaks, much faster.
+            None if it can't be used (then find_peaks() runs the Python code).
+        """
+        if not audfprint_fast.AVAILABLE:
+            return None
+        (srows, scols) = np.shape(sgram)
+        if srows == 0 or scols == 0:
+            return None
+        # Same starting thresholds as the two passes
+        fthresh = self.spreadpeaksinvector(
+            np.max(sgram[:, :np.minimum(10, scols)], axis=1), self.f_sd
+        )
+        bthresh = self.spreadpeaksinvector(sgram[:, -1], self.f_sd)
+        return audfprint_fast.prune_peaks(sgram, fthresh, bthresh,
+                                          self.__sp_vals, a_dec,
+                                          self.maxpksperframe)
+
     def find_peaks(self, d, sr):
         """ Find the local peaks in the spectrogram as basis for fingerprints.
             Returns a list of (time_frame, freq_bin) pairs.
@@ -293,6 +314,10 @@ class Analyzer(object):
         sgram = np.array([scipy.signal.lfilter([1, -1],
                                                [1, -HPF_POLE ** (1 / OVERSAMP)], s_row)
                           for s_row in sgram])[:-1, ]
+        # Compiled version of the pruning below, when numba is there
+        pklist = self._prune_peaks_compiled(sgram, a_dec)
+        if pklist is not None:
+            return pklist
         # Prune to keep only local maxima in spectrum that appear above an online,
         # decaying threshold
         peaks = self._decaying_threshold_fwd_prune(sgram, a_dec)
@@ -307,6 +332,19 @@ class Analyzer(object):
                 pklist.append((col, bin_))
         return pklist
 
+    def _peaks2landmarks_compiled(self, pklist):
+        """ peaks2landmarks() in compiled code, as an array of landmarks.
+            None if it can't be used. """
+        return audfprint_fast.landmarks(pklist, self.mindt, self.targetdt,
+                                        self.targetdf, self.maxpairsperpeak)
+
+    def _landmarks_to_hash(self, pklist):
+        """ Landmarks of pklist, for landmarks2hashes() """
+        landmarks = self._peaks2landmarks_compiled(pklist)
+        if landmarks is None:
+            landmarks = self.peaks2landmarks(pklist)
+        return landmarks
+
     def peaks2landmarks(self, pklist):
         """ Take a list of local peaks in spectrogram
             and form them into pairs as landmarks.
@@ -314,6 +352,9 @@ class Analyzer(object):
             by findpeaks().
             Return a list of (col, peak, peak2, col2-col) landmark descriptors.
         """
+        landmarks = self._peaks2landmarks_compiled(pklist)
+        if landmarks is not None:
+            return [tuple(landmark) for landmark in landmarks.tolist()]
         # Form pairs of peaks into landmarks
         landmarks = []
         if len(pklist) > 0:
@@ -406,10 +447,10 @@ class Analyzer(object):
                 query_hashes = []
                 for peaklist in peaklists:
                     query_hashes.append(landmarks2hashes(
-                        self.peaks2landmarks(peaklist)))
+                        self._landmarks_to_hash(peaklist)))
                 query_hashes = np.concatenate(query_hashes)
             else:
-                query_hashes = landmarks2hashes(self.peaks2landmarks(peaks))
+                query_hashes = landmarks2hashes(self._landmarks_to_hash(peaks))
 
             # Remove duplicates by merging each row into a single value.
             hashes_hashes = (((query_hashes[:, 0].astype(np.uint64)) << 32)
@@ -466,10 +507,31 @@ PEAK_FMT = '<2i'
 PEAK_MAGIC = b'audfprintpeakV00'  # 16 chars, FWIW
 
 
+def _pairs_bytes(pairs):
+    """ The bytes struct.pack('<2i', a, b) gives for each (a, b) of pairs,
+        all at once, or None if numpy can't give exactly the same bytes. """
+    try:
+        pairs = np.asarray(pairs)
+    except (ValueError, TypeError):
+        return None
+    if pairs.ndim == 1 and pairs.size == 0:
+        return b''
+    if (pairs.ndim != 2 or pairs.shape[1] != 2
+            or not np.issubdtype(pairs.dtype, np.integer)):
+        return None
+    if pairs.size and (pairs.min() < -(1 << 31) or pairs.max() >= (1 << 31)):
+        return None
+    return pairs.astype('<i4').tobytes()
+
+
 def hashes_save(hashfilename, hashes):
     """ Write out a list of (time, hash) pairs as 32 bit ints """
+    data = _pairs_bytes(hashes) if HASH_FMT == '<2i' else None
     with open(hashfilename, 'wb') as f:
         f.write(HASH_MAGIC)
+        if data is not None:
+            f.write(data)
+            return
         for time_, hash_ in hashes:
             f.write(struct.pack(HASH_FMT, time_, hash_))
 
@@ -491,8 +553,12 @@ def hashes_load(hashfilename):
 
 def peaks_save(peakfilename, peaks):
     """ Write out a list of (time, bin) pairs as 32 bit ints """
+    data = _pairs_bytes(peaks) if PEAK_FMT == '<2i' else None
     with open(peakfilename, 'wb') as f:
         f.write(PEAK_MAGIC)
+        if data is not None:
+            f.write(data)
+            return
         for time_, bin_ in peaks:
             f.write(struct.pack(PEAK_FMT, time_, bin_))
 

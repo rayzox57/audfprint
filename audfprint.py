@@ -23,6 +23,7 @@ import joblib
 
 # The actual analyzer class/code
 import audfprint_analyze
+import audfprint_fast
 # Access to match functions, used in command line interface
 import audfprint_match
 # My hash_table implementation
@@ -248,6 +249,8 @@ def do_cmd_multiproc(cmd, analyzer, hash_tab, filename_iter, matcher,
                      outdir, type, report, skip_existing=False,
                      strip_prefix=None, ncores=1):
     """ Run the actual command, using multiple processors """
+    # Compile the fingerprinting code once here, not once per process
+    audfprint_fast.warm_up()
     if cmd == 'precompute':
         # precompute fingerprints with joblib
         msgslist = joblib.Parallel(n_jobs=ncores)(
