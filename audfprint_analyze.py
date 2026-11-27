@@ -475,19 +475,18 @@ def hashes_save(hashfilename, hashes):
 
 
 def hashes_load(hashfilename):
-    """ Read back a set of hashes written by hashes_save """
-    hashes = []
+    """ Read back a set of hashes written by hashes_save,
+        as an array of (time, hash) rows (read in one go). """
     fmtsize = struct.calcsize(HASH_FMT)
     with open(hashfilename, 'rb') as f:
         magic = f.read(len(HASH_MAGIC))
         if magic != HASH_MAGIC:
             raise IOError('%s is not a hash file (magic %s)'
                           % (hashfilename, magic))
-        data = f.read(fmtsize)
-        while data is not None and len(data) == fmtsize:
-            hashes.append(struct.unpack(HASH_FMT, data))
-            data = f.read(fmtsize)
-    return hashes
+        data = f.read()
+    nhashes = len(data) // fmtsize
+    return np.frombuffer(data[:nhashes * fmtsize],
+                         dtype='<i4').reshape(nhashes, 2).astype(np.int32)
 
 
 def peaks_save(peakfilename, peaks):

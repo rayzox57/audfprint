@@ -23,6 +23,7 @@ except:
     pass
 
 import audfprint_analyze
+import audfprint_fast
 import audio_read
 import stft
 
@@ -229,10 +230,14 @@ class Matcher(object):
             hits is a matrix as returned by hash_table.get_hits()
             with rows of consisting of [id dtime hash otime] """
         allids = hits[:, 0]
-        ids = np.unique(allids)
-        # rawcounts = np.sum(np.equal.outer(ids, allids), axis=1)
-        # much faster, and doesn't explode memory
-        rawcounts = np.bincount(allids)[ids]
+        return self._best_ids_from_counts(np.bincount(allids), allids.dtype, ht)
+
+    def _best_ids_from_counts(self, allcounts, dtype, ht):
+        """ Same as _best_count_ids(), from the hit count of every id
+            (allcounts[id]). The ids present are the non-zero counts:
+            no need to sort all the hits to find them. """
+        ids = np.flatnonzero(allcounts).astype(dtype)
+        rawcounts = allcounts[ids]
         # Divide the raw counts by the total number of hashes stored
         # for the ref track, to downweight large numbers of chance
         # matches against longer reference tracks.
@@ -310,11 +315,11 @@ class Matcher(object):
         """
         # Sort hits into time_in_original order - needed for _calc_time_range
         sorted_hits = hits[hits[:, 3].argsort()]
-        # Slower, old process for exact match counts
-        allids = sorted_hits[:, 0]
-        alltimes = sorted_hits[:, 1]
-        allhashes = sorted_hits[:, 2]
-        # allotimes = sorted_hits[:, 3]
+        # Group the hits of each id once (still in time_in_original order),
+        # instead of scanning every hit for every id and every mode.
+        grouped = sorted_hits[np.argsort(sorted_hits[:, 0], kind='stable')]
+        first = np.searchsorted(grouped[:, 0], ids, side='left')
+        last = np.searchsorted(grouped[:, 0], ids, side='right')
         # Allocate enough space initially for 4 modes per hit
         maxnresults = len(ids) * 4
         results = np.zeros((maxnresults, 7), np.int32)
@@ -322,11 +327,12 @@ class Matcher(object):
         min_time = 0
         max_time = 0
         for urank, (id, rawcount) in enumerate(zip(ids, rawcounts)):
-            modes, counts = find_modes(alltimes[np.nonzero(allids == id)[0]],
+            idhits = grouped[first[urank]:last[urank]]
+            modes, counts = find_modes(idhits[:, 1],
                                        window=self.window,
                                        threshold=self.threshcount)
             for mode in modes:
-                matchhashes = self._unique_match_hashes(id, sorted_hits, mode)
+                matchhashes = self._unique_match_hashes(id, idhits, mode)
                 # Now we get the exact count
                 filtcount = len(matchhashes)
                 if filtcount >= self.threshcount:
@@ -336,7 +342,7 @@ class Matcher(object):
                         results.resize((maxnresults, results.shape[1]))
                     if self.find_time_range:
                         min_time, max_time = self._calculate_time_ranges(
-                            sorted_hits, id, mode)
+                            idhits, id, mode)
                     results[nresults, :] = [id, filtcount, mode, rawcount,
                                             urank, min_time, max_time]
                     nresults += 1
@@ -371,21 +377,35 @@ class Matcher(object):
         if not hits.size:
             # No hits found, return empty results
             return results
-        # Sort hits into time_in_original order - needed for _calc_time_range
-        sorted_hits = hits[hits[:, 3].argsort()]
-        allids = sorted_hits[:, 0].astype(int)
-        alltimes = sorted_hits[:, 1].astype(int)
+        if self.find_time_range:
+            # Sort hits into time_in_original order - needed for _calc_time_range
+            sorted_hits = hits[hits[:, 3].argsort()]
+        allids = hits[:, 0].astype(int)
+        alltimes = hits[:, 1].astype(int)
         # Make sure every value in alltimes is >=0 for bincount
         mintime = np.amin(alltimes)
         alltimes -= mintime
+        # Group the hits by id and skew once, instead of scanning every hit
+        # for every id: an id can only give a result if one of its skews
+        # holds more than threshcount hits.
+        span = int(np.amax(alltimes)) + 1
+        keys, keycounts = np.unique(allids * span + alltimes, return_counts=True)
+        keyids = keys // span
+        busy = set(np.unique(keyids[keycounts > self.threshcount]).tolist())
+        first = np.searchsorted(keyids, ids, side='left')
+        last = np.searchsorted(keyids, ids, side='right')
         nresults = 0
         min_time = 0
         max_time = 0
         for urank, (id, rawcount) in enumerate(zip(ids, rawcounts)):
             # Make sure id is an int64 before shifting it up.
             id = int(id)
-            # Select the subrange of bincounts corresponding to this id
-            bincounts = np.bincount(alltimes[allids == id])
+            if id not in busy:
+                continue
+            # Bincounts of this id, from its grouped skews
+            skews = keys[first[urank]:last[urank]] - id * span
+            bincounts = np.zeros(int(skews[-1]) + 1, np.intp)
+            bincounts[skews] = keycounts[first[urank]:last[urank]]
             still_looking = True
             # Only consider legit local maxima in bincounts.
             filtered_bincounts = keep_local_maxes(bincounts)
@@ -424,6 +444,13 @@ class Matcher(object):
         """
         # find the implicated id, time pairs from hash table
         # log("nhashes=%d" % np.shape(hashes)[0])
+        if (audfprint_fast.AVAILABLE and not self.exact_count
+                and not self.find_time_range and hashesfor is None):
+            # Compiled version: same rows, several times faster
+            results = audfprint_fast.match_counts(self, ht, hashes,
+                                                  keep_local_maxes)
+            return results[(-results[:, 1]).argsort(),]
+
         hits = ht.get_hits(hashes)
 
         bestids, rawcounts = self._best_count_ids(hits, ht)

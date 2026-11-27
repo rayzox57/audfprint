@@ -18,6 +18,12 @@ import sys
 import numpy as np
 import scipy.io
 
+# Faster gzip decompression for the .pklz files when python-isal is installed
+try:
+    from isal import igzip as gzip_reader
+except ImportError:
+    gzip_reader = gzip
+
 if sys.version_info[0] >= 3:
     # Python 3 specific definitions
     import pickle  # Py3
@@ -150,29 +156,29 @@ class HashTable(object):
     def get_hits(self, hashes):
         """ Return np.array of [id, delta_time, hash, time] rows
             associated with each element in hashes array of [time, hash] rows.
-            This version has get_entry() inlined, it's about 30% faster.
+            Vectorized: same rows in the same order, without a Python loop
+            over the query hashes.
         """
-        # Allocate to largest possible number of hits
-        nhashes = np.shape(hashes)[0]
-        hits = np.zeros((nhashes * self.depth, 4), np.int32)
-        nhits = 0
+        hashes = np.asarray(hashes)
+        if hashes.size == 0:
+            return np.zeros((0, 4), np.int32)
+        hashes = hashes.reshape(-1, 2)
         maxtimemask = (1 << self.maxtimebits) - 1
         hashmask = (1 << self.hashbits) - 1
-        # Fill in
-        for ix in range(nhashes):
-            time_ = hashes[ix][0]
-            hash_ = hashmask & hashes[ix][1]
-            nids = min(self.depth, self.counts[hash_])
-            tabvals = self.table[hash_, :nids]
-            hitrows = nhits + np.arange(nids)
-            # Make external IDs start from 0.
-            hits[hitrows, 0] = (tabvals >> self.maxtimebits) - 1
-            hits[hitrows, 1] = (tabvals & maxtimemask) - time_
-            hits[hitrows, 2] = hash_
-            hits[hitrows, 3] = time_
-            nhits += nids
-        # Discard the excess rows
-        hits.resize((nhits, 4))
+        times = hashes[:, 0].astype(np.int64)
+        hashes_ = hashes[:, 1].astype(np.int64) & hashmask
+        nids = np.minimum(self.depth, np.asarray(self.counts)[hashes_]).astype(np.int64)
+        nhits = int(nids.sum())
+        # Row of the query hash and column in the table of every hit
+        rows = np.repeat(np.arange(len(hashes_)), nids)
+        cols = np.arange(nhits) - np.repeat(np.cumsum(nids) - nids, nids)
+        tabvals = self.table[hashes_[rows], cols].astype(np.int64)
+        hits = np.empty((nhits, 4), np.int32)
+        # Make external IDs start from 0.
+        hits[:, 0] = (tabvals >> self.maxtimebits) - 1
+        hits[:, 1] = (tabvals & maxtimemask) - times[rows]
+        hits[:, 2] = hashes_[rows]
+        hits[:, 3] = times[rows]
         return hits
 
     def save(self, name, params=None, file_object=None):
@@ -203,9 +209,9 @@ class HashTable(object):
             self.load_matlab(name)
         else:
             self.load_pkl(name)
-        nhashes = sum(self.counts)
+        nhashes = int(np.sum(self.counts, dtype=np.int64))
         # Report the proportion of dropped hashes (overfull table)
-        dropped = nhashes - sum(np.minimum(self.depth, self.counts))
+        dropped = nhashes - int(np.sum(np.minimum(self.depth, self.counts), dtype=np.int64))
         print("Read fprints for", sum(n is not None for n in self.names),
               "files (", nhashes, "hashes) from", name,
               "(%.2f%% dropped)" % (100.0 * dropped / max(1, nhashes)))
@@ -215,7 +221,7 @@ class HashTable(object):
         if file_object:
             f = file_object
         else:
-            f = gzip.open(name, 'rb')
+            f = gzip_reader.open(name, 'rb')
         temp = pickle.load(f, **pickle_options)
         if temp.ht_version < HT_OLD_COMPAT_VERSION:
             raise ValueError('Version of ' + name + ' is ' + str(temp.ht_version)

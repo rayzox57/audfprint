@@ -4,3 +4,5 @@ docopt
 joblib
 psutil
 discord-webhook
+numba
+isal
