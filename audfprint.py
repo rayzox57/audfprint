@@ -134,10 +134,9 @@ def make_ht_from_list(analyzer, filelist, hashbits, depth, maxtime, pipe=None):
         the result, else return it """
     # Create new ht instance
     ht = hash_table.HashTable(hashbits=hashbits, depth=depth, maxtime=maxtime)
-    # Add in the files
+    # Add in the files (long .afpk files cut into segments, see ingest)
     for filename in filelist:
-        hashes = analyzer.wavfile2hashes(filename)
-        ht.store(filename, hashes)
+        analyzer.ingest(ht, filename)
     # Pass back to caller
     if pipe:
         pipe.send(ht)
@@ -183,6 +182,12 @@ def do_cmd(cmd, analyzer, hash_tab, filename_iter, matcher, outdir, type, report
             report([time.ctime() + " ingesting #" + str(ix) + ": "
                     + filename + " ..."])
             dur, nhash = analyzer.ingest(hash_tab, filename)
+            if analyzer.soundfilesegments > 1:
+                report(["  %.1f s, longer than the %.1f s of the database: "
+                        "cut into %d segments" % (
+                            dur, (1 << hash_tab.maxtimebits) * analyzer.n_hop
+                            / float(analyzer.target_sr),
+                            analyzer.soundfilesegments)])
             tothashes += nhash
             ix += 1
 
@@ -192,7 +197,13 @@ def do_cmd(cmd, analyzer, hash_tab, filename_iter, matcher, outdir, type, report
     elif cmd == 'remove':
         # Removing files from hash table.
         for filename in filename_iter:
-            hash_tab.remove(filename)
+            segments = hash_tab.segments_of(filename)
+            if filename not in hash_tab.names and segments:
+                # A long .afpk that was cut into segments when added
+                for name in segments:
+                    hash_tab.remove(name)
+            else:
+                hash_tab.remove(filename)
 
     elif cmd == 'list':
         hash_tab.list(lambda x: report([x]))
@@ -325,6 +336,8 @@ def setup_analyzer(args):
         # Default shift is 4 for match, otherwise 1
         analyzer.shifts = 4 if args['match'] else 1
     analyzer.fail_on_error = not args['--continue-on-error']
+    analyzer.split_afpk = not args['--no-split-afpk']
+    analyzer.split_overlap = float(args['--split-overlap'])
     return analyzer
 
 
@@ -409,6 +422,11 @@ Options:
   -v <val>, --verbose <val>       Verbosity level [default: 1]
   -I, --illustrate                Make a plot showing the match
   -J, --illustrate-hpf            Plot the match, using onset enhancement
+  --no-split-afpk                 Don't cut .afpk files longer than the database
+                                  time limit (2**maxtimebits frames, 380.4 s)
+                                  into segments
+  --split-overlap <sec>           Overlap of the segments of a cut .afpk
+                                  [default: 10]
   -W <dir>, --wavdir <dir>        Find sound files under this dir [default: ]
   -V <ext>, --wavext <ext>        Extension to add to wav file names [default: ]
   --version                       Report version number

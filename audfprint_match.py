@@ -560,12 +560,26 @@ class Matcher(object):
 
         msgrslt = []
         if len(rslts) != 0:
+            # (file, time) already reported for this query: overlapping
+            # segments of a cut .afpk find the same place twice
+            seen = []
             for rank, (tophitid, nhashaligned, aligntime, nhashraw, _, _, _) in enumerate(rslts):
+                match = ht.names[tophitid]
+                segment = ht.segment_of(int(tophitid)) if hasattr(ht, 'segment_of') else None
+                if segment is not None:
+                    # A segment of a long .afpk cut while it was added:
+                    # report the file and the time in the whole file
+                    match, start = segment
+                    aligntime = aligntime + start
+                    if any(m == match and abs(t - aligntime) <= self.window
+                           for m, t in seen):
+                        continue
+                seen.append((match, aligntime))
                 # Add the match to the results system
                 self.results.add(
                     dbasename_filename,
                     track=qry,
-                    match=ht.names[tophitid],
+                    match=match,
                     timecode=aligntime * t_hop,
                     hashcommon=nhashaligned,
                     hashtotal=nhashraw,

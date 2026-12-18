@@ -55,6 +55,15 @@ def _bitsfor(maxval):
     return maxvalbits
 
 
+# Key in params of the segments of cut .afpk files: {segment name:
+# (source file, start frame, number of hashes, sample of (time, hash))}.
+# params is saved and
+# read back unchanged by every audfprint version.
+SEGMENTS_PARAM = 'afpk_segments'
+# Hashes of each segment sampled in that record
+SEGMENT_SAMPLE = 16
+
+
 class HashTable(object):
     """
     Simple hash table for storing and retrieving fingerprint hashes.
@@ -317,6 +326,11 @@ class HashTable(object):
         # size = len(self.counts)
         self.names += ht.names
         self.hashesperid = np.append(self.hashesperid, ht.hashesperid)
+        # Segments of cut .afpk files (see audfprint_analyze.split_peaks)
+        segments = ht.params.get(SEGMENTS_PARAM) if isinstance(
+            getattr(ht, 'params', None), dict) else None
+        if segments:
+            self.params.setdefault(SEGMENTS_PARAM, {}).update(segments)
         # Shift all the IDs in the second table down by ncurrent
         idoffset = (1 << self.maxtimebits) * ncurrent
         # Compiled version of the loop below for the buckets that keep all
@@ -385,8 +399,58 @@ class HashTable(object):
             hashes_removed += np.sum(id_in_table[hash_])
         self.names[id_] = None
         self.hashesperid[id_] = 0
+        self.params.get(SEGMENTS_PARAM, {}).pop(name, None)
         self.dirty = True
         print("Removed", name, "(", hashes_removed, "hashes).")
+
+    def add_segment(self, name, source, start_frame, hashes):
+        """ Record that track name is the segment of file source that
+            starts at frame start_frame (a long .afpk cut while adding it):
+            with the number of hashes it holds now and a sample of them
+            (time, hash), which segment_of finds back in the table. """
+        nhashes = int(self.hashesperid[self.names.index(name)])
+        hashes = np.asarray(hashes).reshape(-1, 2)
+        picks = np.unique(np.linspace(0, len(hashes) - 1, SEGMENT_SAMPLE)
+                          .astype(int)) if len(hashes) else []
+        hashmask = (1 << self.hashbits) - 1
+        timemask = (1 << self.maxtimebits) - 1
+        sample = [(int(hashes[i, 0]) & timemask, int(hashes[i, 1]) & hashmask)
+                  for i in picks]
+        self.params.setdefault(SEGMENTS_PARAM, {})[name] = (
+            source, int(start_frame), nhashes, sample)
+
+    def segment_of(self, id_):
+        """ (source file, start frame) if track id_ is a segment recorded
+            by add_segment and still holds the same hashes, else None.
+            Never guessed from the name: a file cut beforehand, or named
+            the same way, is not a recorded segment. """
+        params = getattr(self, 'params', None)
+        segments = params.get(SEGMENTS_PARAM) if isinstance(params, dict) else None
+        if not segments or not (0 <= id_ < len(self.names)):
+            return None
+        name = self.names[id_]
+        entry = segments.get(name) if name else None
+        if (entry is None or len(entry) < 4
+                or int(self.hashesperid[id_]) != int(entry[2])):
+            return None
+        # The sampled hashes of the segment must be in the table under this
+        # id at their times (a file added later under the same name, with
+        # the same number of hashes, would not have them).  Some may have
+        # been dropped from full buckets since: a quarter is enough.
+        idval = (id_ + 1) << self.maxtimebits
+        found = 0
+        for time_, hash_ in entry[3]:
+            vals = self.table[hash_, :min(self.depth, int(self.counts[hash_]))]
+            found += bool(np.any(vals == idval + time_))
+        if not entry[3] or found * 4 < len(entry[3]):
+            return None
+        return entry[0], int(entry[1])
+
+    def segments_of(self, source):
+        """ Names of the recorded segments of file source. """
+        segments = self.params.get(SEGMENTS_PARAM, {})
+        return [name for name, entry in segments.items()
+                if entry[0] == source and name in self.names]
 
     def retrieve(self, name):
         """Return an np.array of (time, hash) pairs found in the table."""

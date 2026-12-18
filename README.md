@@ -46,6 +46,11 @@ Options:
   -v <val>, --verbose <val>       Verbosity level [default: 1]
   -I, --illustrate                Make a plot showing the match
   -J, --illustrate-hpf            Plot the match, using onset enhancement
+  --no-split-afpk                 Don't cut .afpk files longer than the database
+                                  time limit (2**maxtimebits frames, 380.4 s)
+                                  into segments
+  --split-overlap <sec>           Overlap of the segments of a cut .afpk
+                                  [default: 10]
   -W <dir>, --wavdir <dir>        Find sound files under this dir [default: ]
   -V <ext>, --wavext <ext>        Extension to add to wav file names [default: ]
   --version                       Report version number
@@ -145,3 +150,15 @@ Scaling
 The fingerprint database records 2^20 (~1M) distinct fingerprints, with (by default) 100 entries for each fingerprint bucket.  When the bucket fills, track entries are dropped at random; since matching depends only on making a minimum number of matches, but no particular match, dropping some of the more popular ones does not prevent matching.  The Matlab version has been successfully used for databases of 100k+ tracks.  Reducing the hash density (`--density`) leads to smaller reference database size, and the capacity to record more reference items before buckets begin to fill; a density of 7.0 works well.
 
 Times (in units of 256 samples, i.e., 23 ms at the default 11kHz sampling rate) are stored in the bottom 14 bits of each database entry, meaning that times larger than 2^14*0.023 = 380 sec, or about 6 mins, are aliased.  If you want to correctly identify time offsets in tracks longer than this, you need to use a larger `--maxtimebits`; e.g. `--maxtimebits 16` increases the time range to 65,536 frames, or about 25 minutes at 11 kHz.  The trade-off is that the remaining bits in each 32 bit entry (i.e., 18 bits for the default 14 bit times) are used to store the track ID.  Thus, by default, the database can only remember 2^18 = 262k tracks; using a larger `--maxtimebits` will reduce this; similarly, you can increase the number of distinct tracks by reducing `--maxtimebits`, which doesn't prevent matching tracks, but progressively reduces discrimination as the number of distinct time slots reduces (and can make the reported time offsets, and time ranges for `--find-time-ranges`, completely wrong for longer tracks).
+
+### Long .afpk files are cut automatically
+
+A database entry has room for 2^14 = 16,384 frames of time by default, i.e. 380.4 s (6 min 20.4 s) at 11,025 Hz.  A hash starting at a later frame wraps round to 0, and matches in the rest of the file come out at wrong (often negative) times.  So when `new` or `add` meets a precomputed peak file (`.afpk`) longer than that, it cuts it, in memory, into segments that fit:
+
+* the fewest segments that fit, all of the same length (never a short piece at the end), overlapping by `--split-overlap` seconds (10 by default: a query near a cut is also found whole in one segment);
+* each segment starts again at time 0 and is stored as its own track, named `<file> [00h00m00s - 00h06m09s].afpk`;
+* the `.afpk` file itself is not changed, and cutting takes no measurable time.
+
+When a segment is stored, the database records it in its `params` (the segment, its file, its exact start frame, its number of hashes and a sample of its hashes).  `match` then reports a match in a segment as a match in the whole file, at its time in the file (`wuvtfm.afpk` at 1390.55 s rather than `wuvtfm [00h17m57s - 00h24m05s].afpk` at 313.54 s).  Only recorded segments are converted, never from their names alone: a file cut beforehand, or with the same kind of name, is reported as it is, and so is a track whose sampled hashes are not in the table.
+
+The database stays a standard one (14-bit times, the same fields; `params` is read and saved back unchanged by every version).  Any other audfprint reads it, adds to it and merges it, and reports matches in a segment with the segment's name and the time in the segment, which is the same place.  `remove` takes the original file name to remove all its segments, and adding a file whose segments are already there is skipped.  `--no-split-afpk` stores long files whole, as before.
