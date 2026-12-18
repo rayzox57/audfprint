@@ -151,6 +151,12 @@ class Analyzer(object):
         self.soundfilecount = 0
         # Control behavior on file reading error
         self.fail_on_error = True
+        # Cut .afpk files longer than the database time limit into segments
+        # (see split_peaks); overlap between segments, in seconds
+        self.split_afpk = True
+        self.split_overlap = SPLIT_OVERLAP
+        # Number of segments the last ingested file was cut into
+        self.soundfilesegments = 1
 
     def spreadpeaksinvector(self, vector, width=4.0):
         """ Create a blurred version of vector, where each of the local maxes
@@ -451,20 +457,67 @@ class Analyzer(object):
                 query_hashes = np.concatenate(query_hashes)
             else:
                 query_hashes = landmarks2hashes(self._landmarks_to_hash(peaks))
-
-            # Remove duplicates by merging each row into a single value.
-            hashes_hashes = (((query_hashes[:, 0].astype(np.uint64)) << 32)
-                             + query_hashes[:, 1].astype(np.uint64))
-            unique_hash_hash = np.sort(np.unique(hashes_hashes))
-            unique_hashes = np.hstack([
-                (unique_hash_hash >> 32)[:, np.newaxis],
-                (unique_hash_hash & ((1 << 32) - 1))[:, np.newaxis]
-            ]).astype(np.int32)
-            hashes = unique_hashes
-            # Or simply np.unique(query_hashes, axis=0) for numpy >= 1.13
+            hashes = _unique_hashes(query_hashes)
 
         # print("wavfile2hashes: read", len(hashes), "hashes from", filename)
         return hashes
+
+    def peaks2hashes(self, peaks):
+        """ Fingerprint hashes, as (time, hash) rows, of a list of
+            (time, bin) peaks (same as wavfile2hashes for a peak file). """
+        if len(peaks) == 0:
+            return np.zeros((0, 2), np.int32)
+        return _unique_hashes(landmarks2hashes(self._landmarks_to_hash(peaks)))
+
+    def split_peaks(self, filename, peaks, maxtimebits):
+        """ Cut the peaks of a long .afpk file into segments that a
+            database with maxtimebits-bit times stores at their right times.
+
+            Times are stored on maxtimebits bits: 2**14 = 16384 frames of
+            256 samples at 11025 Hz, i.e. 380.4 s.  A hash starting at a
+            later frame would wrap round to 0 and match at a wrong time.
+
+            The file is cut into the fewest segments that fit, all of the
+            same length (so there is never a short piece at the end), with
+            split_overlap seconds of overlap, boundaries on whole seconds.
+            Each segment starts again at time 0 and is named
+              <file without extension> [00h00m00s - 00h06m00s].afpk
+            The exact start frame of each segment is recorded in the
+            database (HashTable.add_segment), so that a match in a segment
+            is reported at its time in the whole file.
+
+            Returns None when the file fits as it is, else a list of
+            (name, start frame, peaks of the segment) . """
+        limit = 1 << maxtimebits
+        times = peaks[:, 0]
+        if not len(times) or int(times.max()) < limit:
+            return None
+        hop = self.n_hop / float(self.target_sr)
+        total = (int(times.max()) + 1) * hop
+        overlap = max(0.0, float(self.split_overlap))
+        # 2 s below the limit: room for boundaries rounded to whole seconds
+        longest = limit * hop - 2.0
+        if overlap >= longest / 2:
+            raise ValueError("split overlap of %.1f s is too long for "
+                             "segments of %.1f s" % (overlap, longest))
+        nsegs = int(np.ceil((total - overlap) / (longest - overlap)))
+        step = (total - overlap) / nsegs
+        starts = [int(round(k * step)) for k in range(nsegs)]
+        ends = [starts[k + 1] + overlap for k in range(nsegs - 1)] + [total]
+        order = np.argsort(times, kind='stable')
+        sorted_times = times[order]
+        root, ext = os.path.splitext(filename)
+        segments = []
+        for start, end in zip(starts, ends):
+            f0 = int(round(start / hop))
+            f1 = min(int(round(end / hop)), f0 + limit)
+            rows = order[np.searchsorted(sorted_times, f0):
+                         np.searchsorted(sorted_times, f1)]
+            seg = peaks[np.sort(rows)].copy()
+            seg[:, 0] -= f0
+            name = "%s [%s - %s]%s" % (root, _hms(start), _hms(end), ext)
+            segments.append((name, f0, seg))
+        return segments
 
     # ########## functions to link to actual hash table index database ###### #
 
@@ -490,6 +543,33 @@ class Analyzer(object):
         #                                                     density=density,
         #                                                     n_fft=n_fft,
         #                                                     n_hop=n_hop)))
+        self.soundfilesegments = 1
+        if self.split_afpk and os.path.splitext(filename)[1] == PRECOMPPKEXT:
+            # Long peak files are stored as several segments (split_peaks)
+            peaks = np.asarray(self.wavfile2peaks(filename), np.int64).reshape(-1, 2)
+            segments = self.split_peaks(filename, peaks,
+                                        getattr(hashtable, 'maxtimebits', 14))
+            if segments is None:
+                hashes = self.peaks2hashes(peaks)
+                hashtable.store(filename, hashes)
+                return self.soundfiledur, len(hashes)
+            taken = [name for name, _, _ in segments if name in hashtable.names]
+            if taken:
+                # Already added (or a track with the same name): adding it
+                # again would mix two sets of hashes under one name
+                print("Skipping", filename, ": already in the database as",
+                      taken[0])
+                self.soundfilesegments = 0
+                return self.soundfiledur, 0
+            nhashes = 0
+            for name, start, seg in segments:
+                hashes = self.peaks2hashes(seg)
+                hashtable.store(name, hashes)
+                if hasattr(hashtable, 'add_segment'):
+                    hashtable.add_segment(name, filename, start, hashes)
+                nhashes += len(hashes)
+            self.soundfilesegments = len(segments)
+            return self.soundfiledur, nhashes
         hashes = self.wavfile2hashes(filename)
         hashtable.store(filename, hashes)
         # return (len(d)/float(sr), len(hashes))
@@ -498,6 +578,27 @@ class Analyzer(object):
         return self.soundfiledur, len(hashes)
 
 
+def _unique_hashes(query_hashes):
+    """ Sorted distinct (time, hash) rows. """
+    # Remove duplicates by merging each row into a single value.
+    hashes_hashes = (((query_hashes[:, 0].astype(np.uint64)) << 32)
+                     + query_hashes[:, 1].astype(np.uint64))
+    unique_hash_hash = np.sort(np.unique(hashes_hashes))
+    return np.hstack([
+        (unique_hash_hash >> 32)[:, np.newaxis],
+        (unique_hash_hash & ((1 << 32) - 1))[:, np.newaxis]
+    ]).astype(np.int32)
+    # Or simply np.unique(query_hashes, axis=0) for numpy >= 1.13
+
+
+def _hms(seconds):
+    """ 1390.4 -> '00h23m10s' (whole seconds) """
+    seconds = int(round(seconds))
+    return "%02dh%02dm%02ds" % (seconds // 3600, seconds // 60 % 60, seconds % 60)
+
+
+# Seconds of overlap between the segments of a long .afpk file
+SPLIT_OVERLAP = 10.0
 # ########## functions to read/write hashes to file for a single track #### #
 
 # Format string for writing binary data to file
@@ -564,19 +665,18 @@ def peaks_save(peakfilename, peaks):
 
 
 def peaks_load(peakfilename):
-    """ Read back a set of (time, bin) pairs written by peaks_save """
-    peaks = []
+    """ Read back a set of (time, bin) pairs written by peaks_save,
+        as an array of (time, bin) rows (read in one go). """
     fmtsize = struct.calcsize(PEAK_FMT)
     with open(peakfilename, 'rb') as f:
         magic = f.read(len(PEAK_MAGIC))
         if magic != PEAK_MAGIC:
             raise IOError('%s is not a peak file (magic %s)'
                           % (peakfilename, magic))
-        data = f.read(fmtsize)
-        while data is not None and len(data) == fmtsize:
-            peaks.append(struct.unpack(PEAK_FMT, data))
-            data = f.read(fmtsize)
-    return peaks
+        data = f.read()
+    npeaks = len(data) // fmtsize
+    return np.frombuffer(data[:npeaks * fmtsize],
+                         dtype='<i4').reshape(npeaks, 2).astype(np.int32)
 
 
 # ####### function signature for Gordon feature extraction
